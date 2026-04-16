@@ -1,0 +1,604 @@
+	//user custom variables that are not modified in general
+	const debug_scene=false;
+	const margin=0.2; 			//frame margin
+	const item_separation=0.05; 	//separation from the wall
+	const max_lights=14;
+
+
+
+//declarations
+	var canvas = document.getElementById("renderCanvas");
+	var sceneToRender = null;
+	var percentage_template=0;
+	var percentage_materials=0;
+	var percentage_artwork=0;
+	let config_file_content;
+	let style_file_content;
+	let fontContent;
+	var galleries=new Object();
+	var scene=null;
+	var current_gallery;
+	var door_material, wall_material, floor_material, header_material;
+	var BJS_materials={};
+	var manual_navigation_idx = null;
+
+
+	//new materials
+	var floor_mat, walls_mat, ceiling_mat, board_mat;
+
+	//device detections
+	var isTouchDevice = false;
+
+
+	var deviceAgent = navigator.userAgent.toLowerCase();
+	isTouchDevice = (deviceAgent.match(/(iphone|ipod|ipad)/) || deviceAgent.match(/(android)/) || deviceAgent.match(/(iemobile)/) || deviceAgent.match(/iphone/i) || deviceAgent.match(/ipad/i) || deviceAgent.match(/ipod/i) || deviceAgent.match(/blackberry/i) || deviceAgent.match(/bada/i));
+
+	//loads the gallery file and updates the loading bar
+	var loadAsset = async(file, scene)=>{
+		return new Promise((res,rej)=>{
+
+
+
+			if (document.getElementById("loaded")!=undefined) {
+				document.getElementById("loaded").id= "loader";
+				document.getElementById("loader").style.display = "flex";
+				document.getElementById("loadingBar_template").style.width="0%";
+			};
+			BABYLON.SceneLoader.LoadAssetContainer(glb_location, file, scene, function (container) {
+				if (container.cameras){
+					container.cameras.pop();
+				}
+				res(container)
+			},
+			function (evt) {
+			// onProgress
+
+				if (evt.lengthComputable) {
+					let total=evt.total;
+					//if (evt.srcElement.getResponseHeader('content-encoding')){
+					//compressed content assume 25% compression
+					//	total=total*0.75;
+					//}
+					percentage_template = (evt.loaded * 100 / total).toFixed();
+				} else {
+					//assume a 20MB file
+					percentage_template = (evt.loaded * 100 / 20000000).toFixed();
+					};
+
+
+				document.getElementById("percentLoaded_template").textContent = `${percentage_template}%`;
+				document.getElementById("loadingBar_template").style.width =`${percentage_template}%`;
+
+		});
+	})
+
+
+	}
+
+
+
+	// Logo material BJS_glow_masked originally used a flat gray RGB + texture red as alpha.
+	// Rewire to sample full texture RGBA and derive alpha from luminance so color logos read true
+	// on black (or dark) backgrounds while staying compatible with the classic white-on-black asset.
+		function patchGlowMaskedMaterialJson(materialJson) {
+		if (!materialJson || !materialJson.blocks) return;
+		var textureBlock = null;
+		for (var i = 0; i < materialJson.blocks.length; i++) {
+			if (materialJson.blocks[i].customType === 'BABYLON.TextureBlock') {
+				textureBlock = materialJson.blocks[i];
+				break;
+			}
+		}
+		if (!textureBlock) return;
+		var frag = null;
+		for (var j = 0; j < materialJson.blocks.length; j++) {
+			if (materialJson.blocks[j].customType === 'BABYLON.FragmentOutputBlock') {
+				frag = materialJson.blocks[j];
+				break;
+			}
+		}
+		if (!frag || !frag.inputs) return;
+		var rgbaIn = null;
+		var aIn = null;
+		for (var k = 0; k < frag.inputs.length; k++) {
+			if (frag.inputs[k].name === 'rgba') rgbaIn = frag.inputs[k];
+			if (frag.inputs[k].name === 'a') aIn = frag.inputs[k];
+		}
+		if (rgbaIn) {
+			rgbaIn.targetBlockId = textureBlock.id;
+			rgbaIn.targetConnectionName = 'rgba';
+		}
+		if (aIn) {
+			delete aIn.targetBlockId;
+			delete aIn.targetConnectionName;
+			delete aIn.inputName;
+		}
+		for (var m = 0; m < materialJson.blocks.length; m++) {
+			if (materialJson.blocks[m].customType === 'BABYLON.ImageSourceBlock' && materialJson.blocks[m].texture) {
+				materialJson.blocks[m].texture.getAlphaFromRGB = true;
+				materialJson.blocks[m].texture.hasAlpha = true;
+				break;
+			}
+		}
+	}
+
+
+
+
+
+	// Load a NodeMaterial JSON, rewriting hardcoded texture URLs to use materials_folder
+	async function loadNodeMaterial(name, jsonUrl, scene) {
+		const response = await fetch(jsonUrl);
+		let text = await response.text();
+		text = text.replaceAll('http://localhost/materials/', '');
+
+		// Try local logo first, fall back to CDN (same pattern as overlay.html)
+		if (text.includes('"logo.png"')) {
+			const localLogoPath = openvgal_location + '/materials/logo.png';
+			if (doesFileExist(localLogoPath)) {
+				const logoAbsUrl = new URL(localLogoPath, window.location.href).href;
+				text = text.replaceAll('"logo.png"', '"' + logoAbsUrl + '"');
+			}
+		}
+
+		const materialJson = JSON.parse(text);
+		if (jsonUrl.indexOf('BJS_glow_masked') !== -1 || jsonUrl.indexOf('MAT_Hall_Counter_Overlay') !== -1) {
+			patchGlowMaskedMaterialJson(materialJson);
+		}
+		const mat = BABYLON.NodeMaterial.Parse(materialJson, scene, materials_folder + '/');
+		mat.name = name;
+		return mat;
+	}
+
+	function doesFileExist(urlToFile) {
+		var xhr = new XMLHttpRequest();
+		xhr.open('HEAD', urlToFile, false);
+		xhr.send();
+		return xhr.status >= 200 && xhr.status < 300;
+	}
+
+	// Toggle plaque visibility at runtime (called from overlay.html switch)
+	window.togglePlaques = function(checkbox) {
+		if (!scene) return;
+		var plaqueMesh = scene.getMeshByName('plaques');
+		if (plaqueMesh) plaqueMesh.isVisible = checkbox.checked;
+	};
+
+
+	window.openvgalApplyOmegaFraming = function() {
+    console.log("Viewer Omega function called");
+	};
+
+	window.initFunction = async function() {
+		var createDefaultEngine = function() {
+			return new BABYLON.Engine(canvas, true, { preserveDrawingBuffer: true, stencil: true,  disableWebGL2Support: false});
+		};
+
+		var asyncEngineCreation = async function() {
+			try {
+				return createDefaultEngine();
+			} catch(e) {
+				console.log("the available createEngine function failed. Creating the default engine instead");
+			return createDefaultEngine();
+			}
+		}
+
+
+
+
+	    var startRenderLoop = function (engine, canvas) {
+            engine.runRenderLoop(function () {
+                if (sceneToRender && sceneToRender.activeCamera) {
+                    sceneToRender.render();
+                }
+            });
+        }
+        var createScene =  function () {
+            var scene = new BABYLON.Scene(engine);
+
+
+
+			// Flight mode state
+			var isFlightMode = false;
+			var isJumping = false;
+			var lastSpaceTime = 0;
+			var spaceTapTimeout = null;
+			var spaceHeld = false;
+			var shiftHeld = false;
+			var vy = 0;           // vertical velocity
+			var GRAVITY = 0.045;
+			var GROUND_Y = 1.8;   // eye level when standing
+			window.isEditorMode = true;   // temporary, allows flight toggle
+
+
+
+			//add default camera
+			const camera = new BABYLON.UniversalCamera("camera", new BABYLON.Vector3(0, 1.5, -5), scene);
+			camera.attachControl();
+
+
+			camera.applyGravity = true;
+			camera.checkCollisions = true;
+
+			camera.ellipsoid = new BABYLON.Vector3(1, 0.9, 1);
+
+			if (isTouchDevice) {
+				camera.minZ = 0.045;
+				camera.speed = 0.25;
+				//camera.angularSensibility = 4000;
+
+				camera.touchAngularSensibility=15000; //higher is slower
+				camera.touchMoveSensibility=600;
+
+
+			} else {
+				camera.minZ = 0.45;
+				camera.speed = 0.25;
+				camera.angularSensibility = 4000;
+
+				camera.keysUp.push(87);
+				camera.keysLeft.push(65);
+				camera.keysDown.push(83);
+				camera.keysRight.push(68);
+			}
+
+
+			// ========== DESKTOP MOVEMENT & FLIGHT MODE ==========
+			// Movement modifiers
+			var openvgalKbdShiftHeld = false;
+			var openvgalKbdZHeld = false;
+			var openvgalPlanarSprintMult = 2;
+			var openvgalFineSpeedMult = 0.1;
+
+			camera._openvgalBaseMoveSpeed = camera.speed;
+
+			function openvgalRefreshWalkSpeedFromKeys(e) {
+				if (e && e.getModifierState) {
+					openvgalKbdShiftHeld = e.getModifierState("Shift");
+				}
+				var sprint = (isFlightMode) ? 1 : (openvgalKbdShiftHeld ? openvgalPlanarSprintMult : 1);
+				var fine = openvgalKbdZHeld ? openvgalFineSpeedMult : 1;
+				camera.speed = camera._openvgalBaseMoveSpeed * sprint * fine;
+			}
+
+			// Keydown handler
+			window.addEventListener("keydown", function (ke) {
+				// Z key: slow movement
+				if (ke.key === "z" || ke.key === "Z") {
+					openvgalKbdZHeld = true;
+					openvgalRefreshWalkSpeedFromKeys(ke);
+				}
+				// Shift key: track held state for flight descent
+				if (ke.key === "Shift") {
+					shiftHeld = true;
+					if (isFlightMode) ke.preventDefault();
+					openvgalRefreshWalkSpeedFromKeys(ke);
+				}
+				// Space key: double-tap toggles flight mode; single tap jumps
+				if (ke.code === "Space" || ke.key === " ") {
+					ke.preventDefault();
+					var now = Date.now();
+					var delta = now - lastSpaceTime;
+					lastSpaceTime = now;
+
+					if (ke.repeat) {
+						spaceHeld = true;
+						return;
+					}
+
+					if (delta < 300) { // double-tap
+						if (spaceTapTimeout) clearTimeout(spaceTapTimeout);
+						spaceTapTimeout = null;
+						if (window.isEditorMode) {
+							isFlightMode = !isFlightMode;
+							camera.applyGravity = !isFlightMode;
+							camera.checkCollisions = !isFlightMode;
+							if (!isFlightMode) {
+								vy = -0.1;
+								camera.cameraDirection.y = 0;
+							} else {
+								vy = 0;
+								isJumping = false;
+							}
+							console.log(isFlightMode ? "Flight mode ON" : "Flight mode OFF");
+							openvgalRefreshWalkSpeedFromKeys(ke);
+						}
+					} else { // single tap
+						if (!isFlightMode && vy === 0) {
+							isJumping = true;
+						}
+						if (spaceTapTimeout) clearTimeout(spaceTapTimeout);
+						spaceTapTimeout = setTimeout(function() {
+							spaceTapTimeout = null;
+						}, 300);
+					}
+					spaceHeld = true;
+				}
+				openvgalRefreshWalkSpeedFromKeys(ke);
+			});
+
+			// Keyup handler
+			window.addEventListener("keyup", function (ke) {
+				if (ke.key === "z" || ke.key === "Z") {
+					openvgalKbdZHeld = false;
+					openvgalRefreshWalkSpeedFromKeys(ke);
+				}
+				if (ke.key === "Shift") {
+					shiftHeld = false;
+					openvgalRefreshWalkSpeedFromKeys(ke);
+				}
+				if (ke.code === "Space" || ke.key === " ") {
+					spaceHeld = false;
+				}
+			});
+
+			window.addEventListener("blur", function () {
+				openvgalKbdZHeld = false;
+				openvgalKbdShiftHeld = false;
+				camera.speed = camera._openvgalBaseMoveSpeed;
+			});
+
+			// Physics loop
+			scene.registerBeforeRender(function() {
+				if (!camera) return;
+				if (isFlightMode) {
+					var vertical = (spaceHeld ? 0.2 : 0) + (shiftHeld ? -0.2 : 0);
+					camera.cameraDirection.y = vertical;
+					vy = 0;
+					isJumping = false;
+				} else {
+					vy -= GRAVITY;
+					camera.position.y += vy;
+					if (camera.position.y <= GROUND_Y) {
+						camera.position.y = GROUND_Y;
+						vy = 0;
+						isJumping = false;
+					}
+					if (isJumping && vy === 0) {
+						vy = 0.32;
+						isJumping = false;
+					}
+				}
+			});
+
+
+
+
+			// Lighting managed by openvgal-lighting.js
+			initGalleryLighting(scene, config_file_content);
+
+			scene.clearColor = new BABYLON.Color3(0.2, 0.3, 0.4);
+			if (debug_scene) {
+				scene.debugLayer.show();
+				}
+
+			// Ctrl+Shift+D toggles the Babylon.js Inspector
+			window.addEventListener("keydown", function (e) {
+				if (e.ctrlKey && e.shiftKey && e.key === "D") {
+					e.preventDefault();
+					if (scene.debugLayer.isVisible()) {
+						scene.debugLayer.hide();
+					} else {
+						scene.debugLayer.show();
+					}
+				}
+			});
+
+            return scene;
+        }
+
+		//receives the events to switch galleries
+		let galleryManager=async function (evt){
+				console.log(evt);
+
+				// Revoke previous blob URLs to free memory (preview mode)
+				if (window._previewBlobUrls && window._previewBlobUrls.length > 0) {
+					window._previewBlobUrls.forEach(url => URL.revokeObjectURL(url));
+					window._previewBlobUrls = [];
+				}
+
+				//only in the first run
+				if ('first' in evt){
+					console.log('First gallery booting');
+				} else {
+					//move elements away from scene unless previously cached
+
+					var keepAssets = new BABYLON.KeepAssets();
+					keepAssets.cameras.push(scene.cameras[0]);
+					// Keep ambient lights (managed by openvgal-lighting.js)
+					scene.lights.forEach(function(l) {
+						if (l.name === 'hemiLight_up' || l.name === 'hemiLight_down') {
+							keepAssets.lights.push(l);
+						}
+					});
+
+
+					for (const material in BJS_materials){
+						keepAssets.materials.push(BJS_materials[material]);
+					}
+
+
+					if (galleries[current_gallery]==undefined) {
+						galleries[current_gallery]=new BABYLON.AssetContainer(scene);
+						galleries[current_gallery].moveAllFromScene(keepAssets);
+					} else {
+						//if cached simply drop them
+						//let temp_assetcontainer=new BABYLON.AssetContainer(scene);
+						//temp_assetcontainer.moveAllFromScene(keepAssets);
+						galleries[current_gallery].removeFromScene();
+					}
+				}
+
+
+				//the current gallery is updated with the user choice
+				current_gallery=evt.source.name;
+				current_gallery=current_gallery.replace(regul_exp_tail,"");
+				current_gallery=current_gallery.replace(regul_exp_door, "");
+
+				//hide info box
+				if (typeof hideInfoBox === 'function') hideInfoBox();
+
+				//the new gallery assets are loaded unless they are already in memory
+				if (galleries[current_gallery]==undefined){
+					//check if it is template glb or not
+					glb_file=config_file_content[current_gallery]["resource"];
+					if (doesFileExist(glb_location + glb_file)){
+						//full glb
+						console.log("loading full glb for gallery " + current_gallery);
+						let temp_assetcontainer=await loadAsset(glb_file, scene);
+						temp_assetcontainer.addAllToScene();
+						setupRoomLighting(scene, config_file_content);
+						freezeGalleryMaterials();
+					} else {
+							glb_file=config_file_content[current_gallery]["template"];
+							//template
+							console.log("Loading template glb for gallery " + current_gallery);
+							let temp_assetcontainer=await loadAsset(glb_file, scene);
+							temp_assetcontainer.addAllToScene();
+
+							// check BJS materials
+							const n_meshes=scene.meshes.length-1;
+							for (var i in scene.meshes) {
+
+								if ((scene.meshes[i].material != null) && scene.meshes[i].material.name.startsWith("BJS_")){
+									let name=scene.meshes[i].material.name;
+
+									if (BJS_materials[name]== undefined){
+										BJS_materials[name] = await loadNodeMaterial('r' + name, materials_folder + '/' + name + '.json', scene);
+										console.log("material " + name + " loaded");
+									}
+								}
+								percentLoaded_materials=Math.round((i/n_meshes)*100);
+								document.getElementById("percentLoaded_materials").textContent = `${percentLoaded_materials}%`;
+								document.getElementById("loadingBar_materials").style.width =`${percentLoaded_materials}%`;
+
+							}
+
+							if (BJS_materials[frame_material]==undefined){
+								BJS_materials[frame_material] = await loadNodeMaterial('r' + frame_material, materials_folder + '/' + frame_material + '.json', scene);
+								console.log("material " + frame_material + " loaded");
+							}
+							if (BJS_materials["BJS_black_metal"]==undefined){
+								BJS_materials["BJS_black_metal"] = await loadNodeMaterial('rBJS_black_metal', materials_folder + '/BJS_black_metal.json', scene);
+								console.log("material BJS_black_metal loaded");
+							}
+							// Room lighting setup first — rect lights must exist before materials are assigned to meshes
+							setupRoomLighting(scene, config_file_content);
+							populate_template(config_file_content, current_gallery, scene);
+							console.log("template populated");
+							freezeGalleryMaterials();
+					}
+
+
+
+				} else {
+					galleries[current_gallery]._wasAddedToScene=false;
+					galleries[current_gallery].addAllToScene();
+					setupRoomLighting(scene, config_file_content);
+					freezeGalleryMaterials();
+
+					// Sync plaque visibility with toggle after restoring cached room
+					var _pt = document.getElementById('plaquesToggle');
+					var _plaqueMesh = scene.getMeshByName('plaques');
+					if (_pt && _plaqueMesh) _plaqueMesh.isVisible = _pt.checked;
+				}
+
+
+
+				//reset camera position
+				scene.cameras[0].position=new BABYLON.Vector3(0, 1.5, -8);
+
+				//locate doors and artwork to setup the action manager
+				gallery_doors=[];
+				gallery_artworks=[];
+				scene.meshes.map((mesh) => {
+					mesh.checkCollisions = true;
+					if (regul_exp_door.test(mesh.name)){
+						gallery_doors.push(mesh.name);
+					} else if (regul_exp_artworks.test(mesh.name) && !mesh.name.startsWith('Occupancy_') && !mesh.name.startsWith('F_') && mesh.name !== 'door_title')
+						gallery_artworks.push(mesh.name);
+					});
+
+				for (const door of gallery_doors){
+					console.log('action manager de '+ door);
+
+					scene.getMeshByName(door).actionManager = new BABYLON.ActionManager();
+					scene.getMeshByName(door).actionManager.registerAction(new BABYLON.ExecuteCodeAction(
+									BABYLON.ActionManager.OnPickTrigger, galleryManager	));
+				}
+
+
+
+				let indice=0;
+				for (const artwork of gallery_artworks){
+					scene.getMeshByName(artwork).actionManager= new BABYLON.ActionManager();
+					scene.getMeshByName(artwork).actionManager.registerAction(
+						new BABYLON.ExecuteCodeAction(
+							{ trigger: BABYLON.ActionManager.OnPickTrigger },
+							CB_artwork_picked(indice)
+						));
+					indice++;
+				}
+
+		}
+
+		// MAIN CODE /////////////////////////////////////
+		//read font
+		let fontfile=await fetch("https://assets.babylonjs.com/fonts/Droid Sans_Regular.json");
+		fontContent=await fontfile.json();
+
+		//read json files - check for preview mode first
+		const previewParam = new URLSearchParams(window.location.search).get('preview');
+		if (previewParam === 'iframe' && window.parent && window.parent.openvgal_config) {
+			// Iframe preview mode - access parent's blob URLs directly
+			config_file_content = window.parent.openvgal_config;
+			const blobUrls = window.parent.openvgal_blobUrls || {};
+			console.log('Preview mode: loaded', Object.keys(blobUrls).length, 'images from parent');
+
+			window.resolveImageUrl = function(resourcePath) {
+				if (blobUrls[resourcePath]) {
+					return blobUrls[resourcePath];
+				}
+				console.warn('Preview: no blob URL for', resourcePath);
+				return hallspics_prefix + resourcePath;
+			};
+		} else {
+			let response = await fetch (config_file_name);
+			config_file_content = await response.json();
+		}
+
+
+		window.engine = await asyncEngineCreation();
+		if (!engine) throw 'engine should not be null.';
+		startRenderLoop(engine, canvas);
+
+		//crete the scene
+		window.current_gallery="root"
+		scene=createScene();
+		const framesPerSecond = 60;
+		const gravity = -9.81;
+		scene.gravity = new BABYLON.Vector3(0, gravity / framesPerSecond, 0);
+		scene.collisionsEnabled = true;
+
+
+
+		//trigger a dummy event to render the first gallery
+		const urlParams = new URLSearchParams(window.location.search);
+		const directGallery = urlParams.get('gallery');
+
+		// Validate gallery exists, fallback to root if not
+		if (directGallery && !config_file_content[directGallery]) {
+			console.warn(`Gallery "${directGallery}" not found, loading root`);
+			window.current_gallery = "root";
+		} else {
+			window.current_gallery = directGallery || "root";
+		}
+
+		// Create synthetic event
+		let evt = {source: {name: `d_${window.current_gallery}_1`}};
+		evt.first = 1;
+		await galleryManager(evt);
+
+	}
+
+	initFunction().then(() => {sceneToRender = scene });
